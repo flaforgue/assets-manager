@@ -3,6 +3,11 @@
 <head>
 <meta charset="utf-8">
 <title>GLB Sorter</title>
+<script>
+  // model-viewer ships Draco and KTX2 decoders but enables its meshopt decoder only when this is set:
+  // without it, EXT_meshopt_compression models (gltfpack / gltf-transform output) fail to load.
+  self.ModelViewerElement = { meshoptDecoderLocation: 'https://cdn.jsdelivr.net/npm/meshoptimizer@0.25.0/meshopt_decoder.js' };
+</script>
 <script type="module" src="https://cdn.jsdelivr.net/npm/@google/model-viewer@4/dist/model-viewer.min.js"></script>
 <style>
   * { box-sizing: border-box; }
@@ -18,21 +23,30 @@
   /* tree */
   #tree { overflow-y: auto; background: #1b1d22; border-right: 1px solid #2c3038; padding: 8px 6px; user-select: none; }
   .kids { margin-left: 12px; padding-left: 8px; border-left: 1px solid #30343d; }
-  .row { display: flex; align-items: center; gap: 6px; padding: 3px 6px; border-radius: 5px; border: 2px dashed transparent; cursor: pointer; min-height: 28px; }
+  /* fixed height: showing the hover buttons must never resize a row */
+  .row { position: relative; display: flex; align-items: center; gap: 6px; padding: 0 6px; border-radius: 5px; border: 2px dashed transparent; cursor: pointer; height: 30px; }
   .row:hover { background: #22252c; }
-  .row.sel { background: #263452; }
+  .row.sel, .row.picked { background: #263452; }
+  .row.focus { outline: 1px solid #5b7fd6; outline-offset: -2px; }
   .row.cur .nm { color: #8fb3ff; font-weight: 600; }
   .row.over { border-color: #2f6fed; background: #263452; }
+  /* where models dragged onto a model will land: just above or below it */
+  .row.ins-before::before, .row.ins-after::after { content: ''; position: absolute; left: 4px; right: 4px; height: 3px; border-radius: 2px; background: #4f8cff; z-index: 1; pointer-events: none; }
+  .row.ins-before::before { top: -3.5px; }
+  .row.ins-after::after { bottom: -3.5px; }
   .tw { width: 14px; text-align: center; opacity: .6; flex: none; font-size: 11px; }
   .ico { flex: none; width: 18px; text-align: center; }
   .nm { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .meta { opacity: .5; font-size: 11px; white-space: nowrap; }
   .acts { display: none; gap: 3px; }
-  .row:hover .acts, .row.sel .acts { display: flex; }
-  .row button { padding: 2px 8px; font-size: 12px; flex: none; }
-  .row button.ic { background: #2c3038; padding: 2px 6px; }
+  .row:hover .acts, .row.sel .acts, .row.focus .acts { display: flex; }
+  .row button { display: inline-flex; align-items: center; justify-content: center; height: 22px; padding: 0 8px; font-size: 12px; line-height: 1; flex: none; }
+  .row button.ic { background: #2c3038; padding: 0 6px; min-width: 24px; }
   .placeholder { padding: 3px 6px 3px 28px; opacity: .35; font-style: italic; font-size: 12px; }
   #tree .empty { padding: 14px; opacity: .5; }
+  /* what a running operation is moving, renaming or deleting */
+  .busy { opacity: .45; }
+  .busy .nm { font-style: italic; }
 
   /* viewer */
   #stage { position: relative; display: flex; flex-direction: column; min-width: 0; }
@@ -48,6 +62,24 @@
   #toast { position: fixed; bottom: 90px; left: 50%; transform: translateX(-50%); background: #2f6fed; padding: 8px 14px; border-radius: 6px; opacity: 0; transition: opacity .2s; pointer-events: none; z-index: 10; }
   #toast.show { opacity: 1; }
   #toast.err { background: #c0392b; }
+
+  /* running operations: a card each, stacked top right; clicks go through them (but to a failed one's ✕) */
+  #jobs { position: fixed; top: 62px; right: 14px; width: 320px; display: flex; flex-direction: column; gap: 8px; z-index: 20; pointer-events: none; }
+  .job { background: #1f2228f2; border: 1px solid #2c3038; border-radius: 8px; padding: 9px 12px 10px; box-shadow: 0 6px 18px #0007; transition: opacity .3s, transform .3s; }
+  .job.enter, .job.leave { opacity: 0; transform: translateX(20px); }
+  .job .top { display: flex; align-items: center; gap: 8px; }
+  .job .ttl { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 600; font-size: 13px; }
+  .job .x { display: none; background: none; padding: 0 4px; opacity: .7; }
+  .job .track { height: 6px; margin: 8px 0 6px; border-radius: 3px; background: #2c3038; overflow: hidden; }
+  .job .fill { height: 100%; width: 0; border-radius: 3px; background: #2f6fed; transition: width .2s; }
+  .job.indet .fill { width: 30%; animation: indet 1.2s ease-in-out infinite; }
+  .job .txt { font-size: 12px; opacity: .65; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .job.ok .fill { background: #2e9d5b; }
+  .job.err { border-color: #c0392b; pointer-events: auto; }
+  .job.err .fill { background: #c0392b; }
+  .job.err .x { display: block; }
+  .job.err .txt { white-space: normal; opacity: .9; }
+  @keyframes indet { from { transform: translateX(-100%); } to { transform: translateX(340%); } }
 </style>
 </head>
 <body>
@@ -60,30 +92,36 @@
 <main>
   <div id="tree"><div class="empty">No folder opened</div></div>
   <section id="stage">
-    <model-viewer id="mv" camera-controls auto-rotate shadow-intensity="1" exposure="1" interaction-prompt="none"></model-viewer>
+    <!-- by default model-viewer stops zooming out at the framed view; 1000% lets the camera back off to 10× that distance -->
+    <model-viewer id="mv" camera-controls auto-rotate shadow-intensity="1" exposure="1" interaction-prompt="none"
+      max-camera-orbit="Infinity 157.5deg 1000%"></model-viewer>
     <div id="empty">No folder opened</div>
     <div id="bar">
       <div id="handle" draggable="true" title="Drag onto a folder in the tree">
         <span>⠿</span><span id="curName">—</span><span id="curMeta"></span>
       </div>
     </div>
-    <div id="hint">↑ ↓ move through the tree · → open folder · ← close / go to parent · Enter rename · Delete delete · N new folder · Ctrl+Z undo · click a model, then "Move here" on a folder (or drag it)</div>
+    <div id="hint">↑ ↓ move through the tree · → open folder · ← close / go to parent · Enter rename · Delete delete · N new folder · Ctrl+Z undo · click a model, then "Move here" on a folder (or drag it) · select a folder, then "Move here" moves the whole folder · Ctrl/⌘+click to select several models · Esc clear selection · drag between models or Alt/⌥+↑ ↓ to reorder them (on this page only)</div>
   </section>
 </main>
 <div id="toast"></div>
+<div id="jobs"></div>
 
 <script>
 const $ = id => document.getElementById(id);
 const mv = $('mv');
 
-let rootHandle = null, root = null;   // folder nodes: {name, handle, path, parent, children}
-let allFiles = [];                    // {id, name, size, dir}
-let nextId = 1;
+let rootHandle = null, root = null;   // folder nodes: {name, handle, path, parent, children, custom?}
+let allFiles = [];                    // {id, name, size, dir, rank?}
+let nextId = 1, rankSeq = 0;          // custom / rank: see "manual order"
 let expanded = new Set(['']);
-let sel = null;                       // {kind:'dir', node} | {kind:'file', f}
+let sel = null;                       // {kind:'dir', node} | {kind:'file', f}  (keyboard focus)
+let picked = new Set();               // multi-selection of files (Ctrl/⌘+click); empty, or 2+ files
 let cur = null;                       // file shown in the viewer
 let history = [];
-let busy = false, url = null, loadToken = 0;
+let busy = false, url = null, loadToken = 0;   // busy: an action is being asked for (its work then runs in the background, see run())
+let renderQueued = 0;
+const isMac = /Mac|iPhone|iPad/.test(navigator.platform);
 
 if (!window.showDirectoryPicker) {
   $('status').textContent = 'This browser cannot access local folders. Use Chrome or Edge.';
@@ -129,25 +167,140 @@ async function entryExists(dir, name) {
   try { await dir.getDirectoryHandle(name); return true; } catch {}
   return false;
 }
-async function copyFile(srcHandle, destDir, destName) {
+const CHUNK = 8 << 20;   // copies are written in slices this big, so that they can report progress
+async function copyFile(srcHandle, destDir, destName, onBytes) {
   const data = await srcHandle.getFile();
   const nh = await destDir.getFileHandle(destName, { create: true });
-  const w = await nh.createWritable();
-  await w.write(data); await w.close();
-}
-async function copyDir(src, dst) {
-  for await (const [n, h] of src.entries()) {
-    if (h.kind === 'file') await copyFile(h, dst, n);
-    else await copyDir(h, await dst.getDirectoryHandle(n, { create: true }));
+  let w = null;
+  try {
+    w = await nh.createWritable();
+    for (let at = 0; at < data.size; at += CHUNK) {
+      const part = data.slice(at, at + CHUNK);
+      await w.write(part);
+      onBytes?.(part.size);
+    }
+    await w.close();
+  } catch (e) {
+    await w?.abort().catch(() => {});
+    await destDir.removeEntry(destName).catch(() => {});   // leave no half-written copy behind
+    throw e;
   }
+}
+// all that is inside a folder, parents before children: its subfolders {name, up, rel} and its files
+// {handle, parent, name, up, rel, size}, where up is the relative path of the folder holding it, rel its own
+async function walk(dir, sizes) {
+  const dirs = [], files = [];
+  const go = async (h, up) => {
+    for await (const [name, c] of h.entries()) {
+      const rel = up ? up + '/' + name : name;
+      if (c.kind === 'directory') { dirs.push({ name, up, rel }); await go(c, rel); }
+      else files.push({ handle: c, parent: h, name, up, rel, size: sizes ? (await c.getFile()).size : 0 });
+    }
+  };
+  await go(dir, '');
+  return { dirs, files };
 }
 async function op(fn) {
   if (busy) return;
   busy = true;
-  try { await fn(); } catch (e) { console.error(e); toast(e.message || String(e), true); }
+  try { await fn(); } catch (e) { console.error(e); toast(e.message || String(e), true); render(); }
   busy = false;
-  $('undo').disabled = !history.length;
+  refreshButtons();
 }
+function refreshButtons() {
+  $('undo').disabled = !history.length;
+  $('rescan').disabled = !root || jobs.size > 0;   // a rescan would pull the tree from under them
+  $('open').disabled = !window.showDirectoryPicker || jobs.size > 0;
+}
+
+// ---------- background operations ----------
+// Moves, renames and deletes run in the background: the tree and the viewer stay usable meanwhile, and
+// several can run at once. What a running one uses is locked (see locks()) so that no other gets in its
+// way. One that takes more than a moment gets a card with a progress bar, top right, stacked with the
+// others; a quick one only toasts its result, as before.
+const jobs = new Set();
+const CARD_DELAY = 400;
+let lockCache = null;
+
+// What running jobs hold. A job lists the files it moves, renames or deletes (files), the folders it
+// moves, renames or deletes with all inside (trees), other folders it writes into (dirs), and the names
+// it is about to create ([folder, name] claims). up: every folder that holds something in use, or is it.
+function locks() {
+  if (lockCache) return lockCache;
+  const files = new Map(), trees = new Map(), up = new Set();
+  const climb = n => { for (; n && !up.has(n); n = n.parent) up.add(n); };
+  for (const j of jobs) {
+    j.files.forEach(f => { files.set(f, j); climb(f.dir); });
+    j.trees.forEach(t => { trees.set(t, j); climb(t); });
+    j.dirs.forEach(climb);
+  }
+  return lockCache = { files, trees, up };
+}
+// the job moving, renaming or deleting folder n, or a folder around it
+function treeJob(n) {
+  const { trees } = locks();
+  for (; n; n = n.parent) if (trees.has(n)) return trees.get(n);
+  return null;
+}
+const fileJob = f => locks().files.get(f) || treeJob(f.dir);
+// a folder that cannot be moved, renamed or deleted now
+const dirInUse = n => locks().up.has(n) || !!treeJob(n);
+const claimed = (dir, name) => [...jobs].some(j => j.claims.some(c => c[0] === dir && c[1] === name));
+function checkFree(dir, names) {
+  const n = names.find(x => claimed(dir, x));
+  if (n) throw new Error(`"${n}" is already on its way into ${displayPath(dir)}`);
+}
+const stillBusy = name => new Error(`"${name}" is busy: wait for the operation in progress to finish`);
+
+// Starts work(job) in the background. It reports with job.set(fraction, text) (fraction null: not known
+// yet) and returns the message to toast. Locks are taken here, before anything awaits.
+function run(spec, work) {
+  const job = { files: [], dirs: [], trees: [], claims: [], ...spec, frac: null, text: '', card: null, raf: 0 };
+  job.set = (frac, text) => {
+    job.frac = frac; job.text = text;
+    if (job.card && !job.raf) job.raf = requestAnimationFrame(() => { job.raf = 0; paint(job); });
+  };
+  jobs.add(job); lockCache = null;
+  const timer = setTimeout(() => openCard(job), CARD_DELAY);
+  (async () => {
+    let msg, err;
+    try { msg = await work(job); } catch (e) { console.error(e); err = e; }
+    clearTimeout(timer);
+    jobs.delete(job); lockCache = null;
+    closeCard(job, msg, err);
+    refreshButtons(); renderLater();
+  })();
+  refreshButtons(); renderLater();
+}
+function openCard(job) {
+  const c = el('div', 'job enter'), top = el('div', 'top'), x = el('button', 'x', '✕'), track = el('div', 'track');
+  x.title = 'Dismiss'; x.onclick = () => dropCard(c);
+  top.append(el('span', 'ttl', job.title), x);
+  track.append(el('div', 'fill'));
+  c.append(top, track, el('div', 'txt'));
+  $('jobs').append(c); job.card = c;
+  paint(job);
+  c.offsetWidth;   // lay it out first, so that it slides in
+  c.classList.remove('enter');
+}
+function paint(job) {
+  const c = job.card, indet = job.frac == null;
+  c.classList.toggle('indet', indet);
+  c.querySelector('.fill').style.width = indet ? '' : Math.min(100, Math.max(0, job.frac * 100)) + '%';
+  c.querySelector('.txt').textContent = job.text;
+}
+function closeCard(job, msg, err) {
+  const text = err && (err.message || String(err));
+  if (!job.card) { if (err) toast(text, true); else if (msg) toast(msg); return; }
+  cancelAnimationFrame(job.raf);
+  if (err) { job.text = text; if (job.frac == null) job.frac = 1; }   // a failed one stays, showing how far it got
+  else { job.text = 'Done'; job.frac = 1; setTimeout(() => dropCard(job.card), 2500); }
+  paint(job);
+  job.card.classList.add(err ? 'err' : 'ok');
+}
+function dropCard(c) { c.classList.add('leave'); setTimeout(() => c.remove(), 300); }
+// closing the page in the middle of a copy would leave half of it behind
+addEventListener('beforeunload', e => { if (jobs.size) { e.preventDefault(); e.returnValue = ''; } });
 
 // ---------- scanning ----------
 async function scanDir(handle, name, path, parent) {
@@ -169,22 +322,34 @@ async function scan(keep = {}) {
   $('status').textContent = 'Scanning…';
   allFiles = []; history = [];
   root = await scanDir(rootHandle, rootHandle.name, '', null);
+  for (const o of keep.orders || []) {   // a Rescan keeps custom orders; models it finds new go at the end
+    const node = findNode(o.path);
+    if (!node) continue;
+    const named = new Map(allFiles.filter(f => f.dir === node).map(f => [f.name, f]));
+    node.custom = true;
+    for (const name of o.names) { const f = named.get(name); if (f) f.rank = ++rankSeq; }
+  }
   const findFile = k => k && allFiles.find(f => f.dir.path === k.path && f.name === k.name);
   cur = findFile(keep.cur) || null;
+  picked = new Set((keep.picked || []).map(findFile).filter(Boolean));
+  if (picked.size < 2) picked.clear();
   if (keep.sel?.kind === 'file') { const f = findFile(keep.sel); sel = f ? { kind: 'file', f } : null; }
   else if (keep.sel?.kind === 'dir') { const n = findNode(keep.sel.path); sel = n ? { kind: 'dir', node: n } : null; }
   if (!sel) sel = { kind: 'dir', node: root };
-  $('rescan').disabled = false;
+  refreshButtons();
   show(); render();
 }
 const keepState = () => ({
   sel: sel && (sel.kind === 'dir' ? { kind: 'dir', path: sel.node.path } : { kind: 'file', path: sel.f.dir.path, name: sel.f.name }),
   cur: cur && { path: cur.dir.path, name: cur.name },
+  picked: [...picked].map(f => ({ path: f.dir.path, name: f.name })),
+  orders: allNodes().filter(n => n.custom).map(n => ({ path: n.path, names: filesIn(n).map(f => f.name) })),
 });
+const allNodes = (n = root) => [n, ...n.children.flatMap(c => allNodes(c))];
 
 $('open').onclick = async () => {
   try { rootHandle = await showDirectoryPicker({ mode: 'readwrite' }); } catch { return; }
-  expanded = new Set(['']); sel = null; cur = null;
+  expanded = new Set(['']); sel = null; cur = null; picked = new Set();
   await op(() => scan());
 };
 $('rescan').onclick = () => op(() => scan(keepState()));
@@ -194,7 +359,7 @@ $('undo').onclick = () => op(undo);
 function filesByDir() {
   const m = new Map();
   for (const f of allFiles) { if (!m.has(f.dir)) m.set(f.dir, []); m.get(f.dir).push(f); }
-  for (const a of m.values()) a.sort(byName);
+  for (const [n, a] of m) sortFiles(n, a);
   return m;
 }
 function aggregate() {
@@ -205,6 +370,13 @@ function aggregate() {
   }
   return agg;
 }
+// files a "Move here" / a drag of the viewer handle acts on (not those an operation is busy with)
+const moving = () => (picked.size ? [...picked] : cur ? [cur] : []).filter(f => !fileJob(f));
+// the folder "Move here" moves instead: the selected one (not the root), unless models are multi-selected
+const movingDir = () => !picked.size && sel?.kind === 'dir' && sel.node !== root ? sel.node : null;
+// a folder can go anywhere but into itself, below itself, or where it already is
+const canMoveDir = (dir, target) => target !== dir.parent && !inside(target, dir);
+const dragIds = files => files.map(f => f.id).join(',');
 function visibleRows() {
   const fm = filesByDir(), out = [];
   const walk = n => {
@@ -216,20 +388,27 @@ function visibleRows() {
 }
 
 // ---------- rendering ----------
-function render() {
+// reveal: scroll the selection into view (not after a change made in the background)
+function render(reveal = true) {
+  cancelAnimationFrame(renderQueued); renderQueued = 0;
   if (!root) return;
   const tree = $('tree'), top = tree.scrollTop;
   const agg = aggregate(), fm = filesByDir();
   tree.innerHTML = '';
   tree.appendChild(buildNode(root, agg, fm));
   tree.scrollTop = top;
-  tree.querySelector('.row.sel')?.scrollIntoView({ block: 'nearest' });
+  if (reveal) tree.querySelector('.row.sel')?.scrollIntoView({ block: 'nearest' });
   const total = allFiles.reduce((s, f) => s + f.size, 0);
-  $('status').textContent = `${root.name} — ${allFiles.length} models, ${fmtSize(total)}`;
+  $('status').textContent = `${root.name} — ${allFiles.length} models, ${fmtSize(total)}` + (picked.size ? ` · ${picked.size} selected` : '');
+  $('curName').textContent = !cur ? '—' : picked.size ? `${cur.name}  + ${picked.size - 1} more` : cur.name;
 }
+
+// for changes made in the background: at most one render a frame, and the tree does not scroll
+const renderLater = () => { renderQueued ||= requestAnimationFrame(() => { renderQueued = 0; render(false); }); };
 
 function buildNode(node, agg, fm) {
   const wrap = document.createElement('div');
+  if (locks().trees.has(node)) wrap.className = 'busy';   // dims it with all inside
   wrap.appendChild(dirRow(node, agg.get(node)));
   if (expanded.has(node.path)) {
     const kids = document.createElement('div');
@@ -245,26 +424,28 @@ function buildNode(node, agg, fm) {
 function el(tag, cls, text) { const e = document.createElement(tag); if (cls) e.className = cls; if (text != null) e.textContent = text; return e; }
 
 function dirRow(node, a) {
-  const open = expanded.has(node.path);
+  const open = expanded.has(node.path), job = locks().trees.get(node), away = treeJob(node);
   const d = el('div', 'row' + (sel?.kind === 'dir' && sel.node === node ? ' sel' : ''));
   const tw = el('span', 'tw', open ? '▼' : '▶');
   tw.onclick = e => { e.stopPropagation(); toggle(node); };
   const nm = el('span', 'nm', node === root ? `${node.name}  (root)` : node.name);
   nm.title = displayPath(node);
-  const meta = el('span', 'meta', a ? `${a.count} · ${fmtSize(a.size)}` : '0');
+  const meta = el('span', 'meta', job ? job.verb + '…' : a ? `${a.count} · ${fmtSize(a.size)}` : '0');
   d.append(tw, el('span', 'ico', open ? '📂' : '📁'), nm, meta);
 
-  if (cur && cur.dir !== node) {
-    const mvBtn = el('button', '', 'Move here');
-    mvBtn.title = `Move ${cur.name} into ${displayPath(node)}`;
-    mvBtn.onclick = e => { e.stopPropagation(); op(() => moveAndAdvance(cur, node)); };
-    d.append(mvBtn);
-  }
+  // no action that would get in the way of a running operation is offered
   const acts = el('span', 'acts');
-  const add = el('button', 'ic', '＋'); add.title = 'New subfolder (N)';
-  add.onclick = e => { e.stopPropagation(); op(() => newFolder(node)); };
-  acts.append(add);
-  if (node !== root) {
+  if (node.custom && !away) {
+    const az = el('button', 'ic', 'A–Z'); az.title = 'List its models A–Z again (forgets the custom order)';
+    az.onclick = e => { e.stopPropagation(); op(() => resetOrder(node)); };
+    acts.append(az);
+  }
+  if (!away) {
+    const add = el('button', 'ic', '＋'); add.title = 'New subfolder (N)';
+    add.onclick = e => { e.stopPropagation(); op(() => newFolder(node)); };
+    acts.append(add);
+  }
+  if (node !== root && !dirInUse(node)) {
     const rn = el('button', 'ic', '✎'); rn.title = 'Rename (Enter)';
     rn.onclick = e => { e.stopPropagation(); sel = { kind: 'dir', node }; op(renameSelected); };
     const del = el('button', 'ic', '🗑'); del.title = 'Delete (Del)';
@@ -273,33 +454,77 @@ function dirRow(node, a) {
   }
   d.append(acts);
 
+  // last in the row, so the hover buttons appear before it and it never moves;
+  // nothing goes into a folder that is itself being moved or deleted
+  const dir = movingDir(), files = away ? [] : moving();
+  if (dir) {
+    if (!away && !dirInUse(dir) && canMoveDir(dir, node)) {
+      const mvBtn = el('button', '', 'Move here');
+      mvBtn.title = `Move the folder ${dir.name} into ${displayPath(node)}`;
+      mvBtn.onclick = e => { e.stopPropagation(); op(() => moveFolder(dir, node)); };
+      d.append(mvBtn);
+    }
+  } else if (files.some(f => f.dir !== node)) {
+    const many = files.length > 1;
+    const mvBtn = el('button', '', many ? `Move ${files.length} here` : 'Move here');
+    mvBtn.title = `Move ${many ? files.length + ' models' : files[0].name} into ${displayPath(node)}`;
+    mvBtn.onclick = e => { e.stopPropagation(); op(() => moveAndAdvance(moving(), node)); };
+    d.append(mvBtn);
+  }
+
   d.onclick = () => select({ kind: 'dir', node });
   d.ondblclick = () => toggle(node);
-  d.ondragover = e => { e.preventDefault(); d.classList.add('over'); };
+  d.ondragover = e => { if (away) return; e.preventDefault(); d.classList.add('over'); };
   d.ondragleave = () => d.classList.remove('over');
   d.ondrop = e => {
     e.preventDefault(); d.classList.remove('over');
-    const id = parseInt(e.dataTransfer.getData('text/plain'), 10);
-    const f = allFiles.find(x => x.id === id);
-    if (f) op(() => moveAndAdvance(f, node));
+    const ids = new Set(e.dataTransfer.getData('text/plain').split(',').map(Number));
+    const files = allFiles.filter(x => ids.has(x.id));
+    if (files.length) op(() => moveAndAdvance(files, node));
   };
   return d;
 }
 
 function fileRow(f) {
-  const d = el('div', 'row' + (sel?.kind === 'file' && sel.f === f ? ' sel' : '') + (f === cur ? ' cur' : ''));
-  d.draggable = true;
+  const focused = sel?.kind === 'file' && sel.f === f, job = locks().files.get(f), locked = !!fileJob(f);
+  const d = el('div', 'row' + (picked.has(f) ? ' picked' : '') + (focused ? (picked.size ? ' focus' : ' sel') : '') + (f === cur ? ' cur' : '') + (job ? ' busy' : ''));
+  d.draggable = !locked;
   const nm = el('span', 'nm', f.name); nm.title = f.name;
-  d.append(el('span', 'tw', ''), el('span', 'ico', '🧊'), nm, el('span', 'meta', fmtSize(f.size)));
+  d.append(el('span', 'tw', ''), el('span', 'ico', '🧊'), nm, el('span', 'meta', job ? job.verb + '…' : fmtSize(f.size)));
   const acts = el('span', 'acts');
-  const rn = el('button', 'ic', '✎'); rn.title = 'Rename (Enter)';
-  rn.onclick = e => { e.stopPropagation(); select({ kind: 'file', f }); op(renameSelected); };
-  const del = el('button', 'ic', '🗑'); del.title = 'Delete (Del)';
-  del.onclick = e => { e.stopPropagation(); select({ kind: 'file', f }); op(deleteSelected); };
-  acts.append(rn, del);
+  if (!locked) {
+    const rn = el('button', 'ic', '✎'); rn.title = 'Rename (Enter)';
+    rn.onclick = e => { e.stopPropagation(); select({ kind: 'file', f }); op(renameSelected); };
+    const del = el('button', 'ic', '🗑'); del.title = 'Delete (Del)';
+    del.onclick = e => { e.stopPropagation(); select({ kind: 'file', f }); op(deleteSelected); };
+    acts.append(rn, del);
+  }
   d.append(acts);
-  d.onclick = () => select({ kind: 'file', f });
-  d.ondragstart = e => e.dataTransfer.setData('text/plain', String(f.id));
+  // Ctrl/⌘+click toggles the file in the multi-selection. Handled on mousedown because on a Mac
+  // Ctrl+click never fires "click" (it opens the context menu instead, suppressed on #tree).
+  d.onmousedown = e => {
+    if (!(e.ctrlKey || e.metaKey) || e.target.closest('button') || fileJob(f)) return;
+    if (e.button !== 0 && !(isMac && e.ctrlKey)) return;
+    togglePick(f);
+  };
+  d.onclick = e => { if (!e.ctrlKey && !e.metaKey) select({ kind: 'file', f }); };
+  d.ondragstart = e => e.dataTransfer.setData('text/plain', dragIds((picked.has(f) ? [...picked] : [f]).filter(x => !fileJob(x))));
+  // models dropped on a model go just above it (top half of the row) or below it (bottom half)
+  const after = e => e.clientY > d.getBoundingClientRect().top + d.offsetHeight / 2;
+  const unmark = () => d.classList.remove('ins-before', 'ins-after');
+  d.ondragover = e => {
+    if (treeJob(f.dir)) return;   // its folder is being moved or deleted
+    e.preventDefault();
+    const a = after(e);
+    d.classList.toggle('ins-after', a); d.classList.toggle('ins-before', !a);
+  };
+  d.ondragleave = e => { if (!d.contains(e.relatedTarget)) unmark(); };
+  d.ondrop = e => {
+    e.preventDefault(); unmark();
+    const ids = new Set(e.dataTransfer.getData('text/plain').split(',').map(Number));
+    const files = allFiles.filter(x => ids.has(x.id));
+    if (files.length) op(() => dropAt(files, f, after(e)));
+  };
   return d;
 }
 
@@ -310,23 +535,33 @@ function toggle(node) {
 
 function select(item) {
   if (!item) return;
-  sel = item;
+  sel = item; picked.clear();
   if (item.kind === 'file' && item.f !== cur) { cur = item.f; show(); }
   render();
 }
+
+function togglePick(f) {
+  if (!picked.size && sel?.kind === 'file') picked.add(sel.f);   // the selected file joins the set
+  picked.has(f) ? picked.delete(f) : picked.add(f);
+  sel = { kind: 'file', f };
+  let view = picked.has(f) ? f : f === cur ? [...picked].at(-1) : cur;
+  if (picked.size === 1) { view = [...picked][0]; sel = { kind: 'file', f: view }; picked.clear(); }
+  if (view && view !== cur) { cur = view; show(); }
+  render();
+}
+$('tree').addEventListener('contextmenu', e => { if (isMac && e.ctrlKey) e.preventDefault(); });
 
 async function show() {
   const token = ++loadToken;
   if (!cur) {
     if (url) { URL.revokeObjectURL(url); url = null; }
     mv.removeAttribute('src');
-    $('curName').textContent = '—'; $('curMeta').textContent = '';
+    $('curMeta').textContent = '';
     $('empty').style.display = 'flex';
     $('empty').textContent = root ? 'Click a model in the tree to preview it' : 'No folder opened';
     return;
   }
   $('empty').style.display = 'none';
-  $('curName').textContent = cur.name;
   $('curMeta').textContent = `${fmtSize(cur.size)} · ${displayPath(cur.dir)}`;
   try {
     const fh = await cur.dir.handle.getFileHandle(cur.name);
@@ -337,153 +572,483 @@ async function show() {
     mv.src = url;
   } catch (e) { toast('Could not load ' + cur.name + ': ' + e.message, true); }
 }
-$('handle').ondragstart = e => { if (cur) e.dataTransfer.setData('text/plain', String(cur.id)); };
+// a model that cannot be displayed says so, instead of leaving an empty (dark) viewer
+mv.addEventListener('error', e => {
+  if (!cur || mv.src !== url) return;
+  // model-viewer's own message is unhelpful ("reading 'scene'"); three.js logs the real cause
+  $('empty').textContent = `Could not display ${cur.name}: the file is damaged or uses an unsupported glTF extension (details in the browser console)`;
+  $('empty').style.display = 'flex';
+  toast(`Could not display ${cur.name}`, true);
+});
+// An occlusion map that is black everywhere (some Unreal exports write a 1×1 black one) blocks all
+// the environment light model-viewer lights a model with, so it renders pure black: drop such maps.
+mv.addEventListener('load', async () => {
+  const token = loadToken;
+  let dropped = 0;
+  for (const m of mv.model?.materials || []) {
+    const tex = m.occlusionTexture?.texture;
+    if (!tex) continue;
+    try { if (await meanRed(tex.source) < 13) { m.occlusionTexture.setTexture(null); dropped++; } }
+    catch (e) { console.warn('Could not check an occlusion map', e); }
+  }
+  if (dropped && token === loadToken) $('curMeta').textContent += ' · black occlusion map ignored';
+});
+async function meanRed(image) {   // average red channel (where glTF reads occlusion), 0–255
+  const src = await image.createThumbnail(16, 16);
+  const img = new Image(); img.src = src; await img.decode(); URL.revokeObjectURL(src);
+  const c = document.createElement('canvas'); c.width = c.height = 16;
+  const g = c.getContext('2d'); g.drawImage(img, 0, 0);
+  const d = g.getImageData(0, 0, 16, 16).data;
+  let s = 0; for (let i = 0; i < d.length; i += 4) s += d[i];
+  return s / (d.length / 4);
+}
+$('handle').ondragstart = e => { if (cur) e.dataTransfer.setData('text/plain', dragIds(moving())); };
+
+// ---------- manual order ----------
+// A folder lists its models A–Z until they are reordered (dragged between models, or Alt+↑/↓). It then
+// keeps a custom order (node.custom): by each model's rank, a number from rankSeq. A model without a rank
+// (found new by a Rescan) goes at the end, A–Z among such. The order exists in this page only: nothing on
+// disk changes, and the next visit starts A–Z again.
+const sortFiles = (node, files) => files.sort(node.custom ? (a, b) => (a.rank ?? Infinity) - (b.rank ?? Infinity) || byName(a, b) : byName);
+const filesIn = node => sortFiles(node, allFiles.filter(f => f.dir === node));
+const nextIn = (node, f) => { const l = filesIn(node); return l[l.indexOf(f) + 1] || null; };
+// put files (already in node, in this order) just before anchor; at the end if anchor is null or not there
+function place(node, files, anchor) {
+  const list = filesIn(node).filter(f => !files.includes(f));
+  const i = list.indexOf(anchor);
+  list.splice(i < 0 ? list.length : i, 0, ...files);
+  list.forEach(f => f.rank = ++rankSeq);
+  node.custom = true;
+}
+const snapOrder = node => ({ node, custom: !!node.custom, ranks: new Map(allFiles.filter(f => f.dir === node).map(f => [f, f.rank])) });
+function restoreOrder(s) {
+  s.node.custom = s.custom;
+  for (const [f, r] of s.ranks) if (f.dir === s.node) f.rank = r;
+}
+// an undo step; a run of Alt+↑/↓ presses on the same models (same key) makes a single one
+function recordOrder(snaps, files, what, key) {
+  const last = history.at(-1);
+  if (key && last?.type === 'order' && last.key === key) {
+    for (const s of snaps) if (!last.snaps.some(o => o.node === s.node)) last.snaps.push(s);
+    return;
+  }
+  history.push({ type: 'order', snaps, files, what, key });
+}
+// files in the order the tree lists them
+function inTreeOrder(files) {
+  const want = new Set(files), fm = filesByDir(), out = [];
+  const walk = n => { n.children.forEach(walk); (fm.get(n) || []).forEach(f => want.has(f) && out.push(f)); };
+  walk(root);
+  return out;
+}
+
+// models dropped on a model row, before or after it: those from its folder are reordered at once,
+// those from elsewhere are moved into it and land at that spot
+function dropAt(files, row, after) {
+  const node = row.dir, list = filesIn(node);
+  const anchor = list.slice(list.indexOf(row) + (after ? 1 : 0)).find(f => !files.includes(f)) || null;
+  const here = inTreeOrder(files.filter(f => f.dir === node && !fileJob(f)));
+  const away = inTreeOrder(files.filter(f => f.dir !== node));
+  if (here.length) {
+    const snap = snapOrder(node);
+    place(node, here, anchor);
+    if (filesIn(node).some((f, i) => f !== list[i])) recordOrder([snap], here, 'reorder');
+    else restoreOrder(snap);   // dropped where they already were
+    render(false);
+  }
+  if (away.length) moveAndAdvance(away, node, { anchor });
+}
+
+// Alt+↑ / Alt+↓: the selected model(s) one place up or down in their folder
+function shiftSelected(step) {
+  const files = (picked.size ? [...picked] : sel?.kind === 'file' ? [sel.f] : []).filter(f => !fileJob(f));
+  const set = new Set(files), snaps = [];
+  for (const node of new Set(files.map(f => f.dir))) {
+    const list = filesIn(node), was = [...list];
+    // each selected model swaps with the unselected one next to it: a group moves as a block
+    if (step < 0) { for (let i = 1; i < list.length; i++) if (set.has(list[i]) && !set.has(list[i - 1])) [list[i - 1], list[i]] = [list[i], list[i - 1]]; }
+    else { for (let i = list.length - 2; i >= 0; i--) if (set.has(list[i]) && !set.has(list[i + 1])) [list[i], list[i + 1]] = [list[i + 1], list[i]]; }
+    if (list.every((f, i) => f === was[i])) continue;   // already at the top / bottom
+    snaps.push(snapOrder(node));
+    list.forEach(f => f.rank = ++rankSeq);
+    node.custom = true;
+  }
+  if (!snaps.length) return;
+  recordOrder(snaps, files, 'reorder', 'keys:' + files.map(f => f.id).sort().join(','));
+  render();
+}
+
+function resetOrder(node) {
+  const snap = snapOrder(node);
+  node.custom = false;
+  recordOrder([snap], [], 'A–Z sort');
+  render(false);
+  toast(`Models in ${displayPath(node)} sorted A–Z`);
+}
 
 // ---------- file operations ----------
-async function moveFileObj(f, target) {
+async function moveFileObj(f, target, onBytes) {
   if (f.dir === target) return;
   if (await entryExists(target.handle, f.name)) throw new Error(`"${f.name}" already exists in ${displayPath(target)}`);
   const fh = await f.dir.handle.getFileHandle(f.name);
   let done = false;
   if (typeof fh.move === 'function') { try { await fh.move(target.handle); done = true; } catch {} }
-  if (!done) { await copyFile(fh, target.handle, f.name); await f.dir.handle.removeEntry(f.name); }
+  if (!done) { await copyFile(fh, target.handle, f.name, onBytes); await f.dir.handle.removeEntry(f.name); }
   f.dir = target;
+  if (target.custom) f.rank = ++rankSeq;   // new in a reordered folder: at the end
 }
 
-async function renameFileObj(f, newName) {
+async function renameFileObj(f, newName, onBytes) {
   if (newName === f.name) return;
   if (await entryExists(f.dir.handle, newName)) throw new Error(`"${newName}" already exists here`);
   const fh = await f.dir.handle.getFileHandle(f.name);
   let done = false;
   if (typeof fh.move === 'function') { try { await fh.move(newName); done = true; } catch {} }
-  if (!done) { await copyFile(fh, f.dir.handle, newName); await f.dir.handle.removeEntry(f.name); }
+  if (!done) { await copyFile(fh, f.dir.handle, newName, onBytes); await f.dir.handle.removeEntry(f.name); }
   f.name = newName;
 }
 
-// next file in tree order after f (else the one before), computed before f moves
+// progress of moving files, in bytes (they only advance during a move that has to copy) and in files;
+// add: onBytes for moveFileObj, next(f): f is done
+function tally(job, files) {
+  const total = files.reduce((s, f) => s + f.size, 0), n = files.length;
+  let bytes = 0, base = 0, count = 0;
+  const tell = () => job.set(total ? Math.min(bytes / total, 1) : count / n,
+    (n > 1 ? `${count} of ${n} models · ` : '') + `${fmtSize(bytes)} of ${fmtSize(total)}`);
+  tell();
+  return { add: b => { bytes += b; tell(); }, next: f => { bytes = base += f.size; count++; tell(); } };
+}
+
+// next file in tree order after f (else the one before) that no operation is busy with
 function neighbourFile(f) {
   const rows = visibleRows();
   const i = rows.findIndex(r => r.kind === 'file' && r.f === f);
   if (i < 0) return null;
-  return rows.slice(i + 1).find(r => r.kind === 'file') || rows.slice(0, i).reverse().find(r => r.kind === 'file') || null;
+  const ok = r => r.kind === 'file' && !fileJob(r.f);
+  return rows.slice(i + 1).find(ok) || rows.slice(0, i).reverse().find(ok) || null;
 }
 
-async function moveAndAdvance(f, target) {
-  if (f.dir === target) return;
-  const wasCur = f === cur;
-  const next = wasCur ? neighbourFile(f) : null;
-  const from = f.dir;
-  await moveFileObj(f, target);
-  history.push({ type: 'move', f, from });
-  if (wasCur && next) { cur = next.f; sel = next; }
-  else if (sel?.kind === 'file' && sel.f === f) sel = { kind: 'file', f };
-  show(); render();
-  toast(`${f.name} → ${displayPath(target)}`);
+// the selection and the viewer leave what an operation just took: to the next row it does not use,
+// else the one before
+function stepOff() {
+  const free = r => !(r.kind === 'file' ? fileJob(r.f) : treeJob(r.node));
+  if (sel && !free(sel)) {
+    const rows = visibleRows(), i = rows.findIndex(r => sameSel(r, sel));
+    sel = rows.slice(i + 1).find(free) || rows.slice(0, Math.max(i, 0)).reverse().find(free) || { kind: 'dir', node: root };
+  }
+  if (cur && fileJob(cur)) { cur = sel.kind === 'file' ? sel.f : null; show(); }
+  render();
 }
 
-async function renameSelected() {
+// drop history records that refer to files (or source folders) that no longer exist
+function pruneHistory(gone) {
+  history = history.flatMap(h => {
+    if (h.type === 'order') { const snaps = h.snaps.filter(s => !gone(null, s.node)); return snaps.length ? [{ ...h, snaps }] : []; }
+    if (h.type !== 'move') return gone(h.f) ? [] : [h];
+    const moves = h.moves.filter(m => !gone(m.f, m.from));
+    return moves.length ? [{ ...h, moves }] : [];
+  });
+}
+
+// files deleted from disk (and the folder that held them, if it went too) leave the model,
+// the history and the selection
+function forget(gone, folder) {
+  if (folder) folder.parent.children = folder.parent.children.filter(c => c !== folder);
+  allFiles = allFiles.filter(f => !gone.has(f));
+  pruneHistory((f, from) => gone.has(f) || !!(folder && from && inside(from, folder)));
+  gone.forEach(f => picked.delete(f));
+  if (picked.size < 2) picked.clear();
+  if (sel && (sel.kind === 'file' ? gone.has(sel.f) : folder && inside(sel.node, folder))) {
+    sel = { kind: 'dir', node: folder ? folder.parent : sel.f.dir };
+  }
+  if (gone.has(cur)) { cur = null; show(); }
+}
+
+// move one or several files into target as a single undo step, in the background;
+// the viewer advances to the next model as soon as the move has started.
+// at: {anchor} when they were dropped between models: they land just before anchor (null: at the end)
+function moveAndAdvance(files, target, at) {
+  files = files.filter(f => f.dir !== target);
+  if (!files.length) return;
+  const names = new Set();
+  for (const f of files) {
+    if (names.has(f.name)) throw new Error(`Two selected models are both named "${f.name}"`);
+    names.add(f.name);
+  }
+  const busyOne = files.find(fileJob);
+  if (busyOne) throw stillBusy(busyOne.name);
+  if (treeJob(target)) throw stillBusy(target.name);
+  checkFree(target, [...names]);
+  const where = displayPath(target), many = files.length > 1;
+  run({
+    verb: 'moving', title: `Moving ${many ? files.length + ' models' : files[0].name} → ${where}`,
+    files, dirs: [target], claims: files.map(f => [target, f.name]),
+  }, async job => {
+    for (const f of files) if (await entryExists(target.handle, f.name)) throw new Error(`"${f.name}" already exists in ${where}`);
+    if (cur && files.includes(cur)) {
+      const next = neighbourFile(cur);
+      if (next) { cur = next.f; sel = next; show(); }
+    }
+    files.forEach(f => picked.delete(f));
+    if (picked.size < 2) picked.clear();
+    render();
+    const t = tally(job, files), moves = [];
+    try {
+      for (const f of files) {
+        const from = f.dir, anchor = from.custom ? nextIn(from, f) : undefined;   // for undo: back to its place
+        await moveFileObj(f, target, t.add);
+        if (at) place(target, [f], at.anchor);
+        moves.push({ f, from, anchor }); t.next(f);
+      }
+    } finally {
+      if (moves.length) history.push({ type: 'move', moves });
+      if (moves.some(m => m.f === cur)) show();
+    }
+    return many ? `${files.length} models → ${where}` : `${files[0].name} → ${where}`;
+  });
+}
+
+function renameSelected() {
   if (!sel) return;
-  if (sel.kind === 'file') {
-    const f = sel.f;
-    let name = askName('Rename file:', f.name);
-    if (!name) return;
-    if (!/\.glb$/i.test(name)) name += '.glb';
-    if (name === f.name) return;
-    const old = f.name;
-    await renameFileObj(f, name);
+  if (sel.kind === 'dir') return renameFolder(sel.node);
+  const f = sel.f;
+  if (fileJob(f)) throw stillBusy(f.name);
+  let name = askName('Rename file:', f.name);
+  if (!name) return;
+  if (!/\.glb$/i.test(name)) name += '.glb';
+  if (name === f.name) return;
+  checkFree(f.dir, [name]);
+  const old = f.name;
+  run({ verb: 'renaming', title: `Renaming ${old} → ${name}`, files: [f], claims: [[f.dir, name]] }, async job => {
+    await renameFileObj(f, name, tally(job, [f]).add);
     history.push({ type: 'rename', f, old });
     if (f === cur) show();
-    render();
-    toast(`Renamed to ${name}`);
-  } else {
-    await renameFolder(sel.node);
-  }
+    return `Renamed to ${name}`;
+  });
 }
 
-async function renameFolder(node) {
+function renameFolder(node) {
   if (node === root) { toast('The root folder cannot be renamed here', true); return; }
+  if (dirInUse(node)) throw stillBusy(node.name);
   const name = askName('Rename folder:', node.name);
   if (!name || name === node.name) return;
-  const parent = node.parent.handle;
-  if (await entryExists(parent, name)) throw new Error(`"${name}" already exists`);
-  const oldP = node.path;
-  const newP = node.parent.path ? node.parent.path + '/' + name : name;
-  const keep = keepState();
-  let done = false;
-  if (typeof node.handle.move === 'function') { try { await node.handle.move(name); done = true; } catch {} }
-  if (!done) {
-    $('status').textContent = `Renaming ${node.name} (copying contents)…`;
-    const nd = await parent.getDirectoryHandle(name, { create: true });
-    await copyDir(node.handle, nd);
-    await parent.removeEntry(node.name, { recursive: true });
-  }
-  const remap = p => (p === oldP || p.startsWith(oldP + '/')) ? newP + p.slice(oldP.length) : p;
-  expanded = new Set([...expanded].map(remap));
-  if (keep.sel) keep.sel.path = remap(keep.sel.path);
-  if (keep.cur) keep.cur.path = remap(keep.cur.path);
-  await scan(keep);
-  toast(`Folder renamed to ${name}`);
+  relocateFolder(node, node.parent, name, 'renaming', `Renaming folder ${node.name} → ${name}`, `Folder renamed to ${name}`);
 }
 
-async function deleteSelected() {
+function moveFolder(node, target) {
+  if (node === root || !canMoveDir(node, target)) return;
+  const where = displayPath(target);
+  relocateFolder(node, target, node.name, 'moving', `Moving folder ${node.name} → ${where}`, `${node.name} → ${where}`);
+}
+
+// a folder renamed and/or moved under another parent, in the background. Its node, and the nodes and
+// files inside, stay the same objects with new paths and handles: selection, viewer and history follow.
+function relocateFolder(node, parent, name, verb, title, msg) {
+  if (dirInUse(node)) throw stillBusy(node.name);
+  if (treeJob(parent)) throw stillBusy(parent.name);
+  checkFree(parent, [name]);
+  run({ verb, title, trees: [node], dirs: [parent], claims: [[parent, name]] }, async job => {
+    if (await entryExists(parent.handle, name)) throw new Error(`"${name}" already exists in ${displayPath(parent)}`);
+    let done = false;
+    if (typeof node.handle.move === 'function') {
+      try { await (parent === node.parent ? node.handle.move(name) : node.handle.move(parent.handle, name)); done = true; } catch {}
+    }
+    if (!done) {
+      await copyTree(job, node.handle, parent.handle, name);
+      job.set(null, 'Removing the original…');
+      try { await node.parent.handle.removeEntry(node.name, { recursive: true }); }
+      catch (e) { throw new Error(`${node.name} was copied into ${displayPath(parent)}, but the original could not be removed (${e.message}). Rescan to see where things are.`); }
+    }
+    // the old handles point at the old place: get the new ones first, then change the model in one go
+    const handles = new Map();
+    const reach = async (n, h) => {
+      handles.set(n, h);
+      for (const c of n.children) { const ch = await h.getDirectoryHandle(c.name).catch(() => null); if (ch) await reach(c, ch); }
+    };
+    await reach(node, await parent.handle.getDirectoryHandle(name));
+    const oldP = node.path;
+    node.parent.children = node.parent.children.filter(c => c !== node);
+    node.parent = parent; node.name = name;
+    parent.children.push(node); parent.children.sort(byName);
+    const repath = n => {
+      n.path = n.parent.path ? n.parent.path + '/' + n.name : n.name;
+      n.handle = handles.get(n) || n.handle;
+      n.children.forEach(repath);
+    };
+    repath(node);
+    const remap = p => (p === oldP || p.startsWith(oldP + '/')) ? node.path + p.slice(oldP.length) : p;
+    expanded = new Set([...expanded].map(remap));
+    expandTo(parent);   // show it where it went
+    if (cur && inside(cur.dir, node)) show();
+    if (sel?.kind === 'dir' && sel.node === node) render();
+    return msg;
+  });
+}
+
+// how a folder that cannot be moved in place moves: everything is copied (empty subfolders too), with
+// progress in bytes; a copy that fails part way is removed again
+async function copyTree(job, src, destParent, name) {
+  job.set(null, 'Counting files…');
+  const { dirs, files } = await walk(src, true);
+  const total = files.reduce((s, f) => s + f.size, 0);
+  let bytes = 0, count = 0;
+  const tell = () => job.set(total ? Math.min(bytes / total, 1) : count / (files.length || 1),
+    `Copying ${count} of ${files.length} files · ${fmtSize(bytes)} of ${fmtSize(total)}`);
+  const made = new Map([['', await destParent.getDirectoryHandle(name, { create: true })]]);
+  try {
+    for (const d of dirs) made.set(d.rel, await made.get(d.up).getDirectoryHandle(d.name, { create: true }));
+    tell();
+    for (const f of files) {
+      const before = bytes;
+      await copyFile(f.handle, made.get(f.up), f.name, b => { bytes += b; tell(); });
+      bytes = before + f.size; count++; tell();
+    }
+  } catch (e) {
+    await destParent.removeEntry(name, { recursive: true }).catch(() => {});
+    throw e;
+  }
+}
+
+// delete the selected model(s), or the selected folder with all inside, in the background;
+// the selection moves on at once
+function deleteSelected() {
   if (!sel) return;
-  const rowsBefore = visibleRows();
-  const i = rowsBefore.findIndex(r => sameSel(r, sel));
   if (sel.kind === 'file') {
-    const f = sel.f;
-    if (!confirm(`Delete "${f.name}" (${fmtSize(f.size)})?\n\nThe file is removed from disk. This cannot be undone.`)) return;
-    await f.dir.handle.removeEntry(f.name);
-    allFiles = allFiles.filter(x => x !== f);
-    history = history.filter(h => h.f !== f);
-    if (cur === f) cur = null;
-    toast(`Deleted ${f.name}`);
+    const files = picked.size ? [...picked] : [sel.f], many = files.length > 1;
+    const busyOne = files.find(fileJob);
+    if (busyOne) throw stillBusy(busyOne.name);
+    const size = files.reduce((s, f) => s + f.size, 0);
+    const what = many ? `${files.length} models (${fmtSize(size)})` : `"${files[0].name}" (${fmtSize(size)})`;
+    if (!confirm(`Delete ${what}?\n\n${many ? 'The files are' : 'The file is'} removed from disk. This cannot be undone.`)) return;
+    run({ verb: 'deleting', title: many ? `Deleting ${files.length} models` : `Deleting ${files[0].name}`, files }, async job => {
+      const gone = new Set();
+      try {
+        for (const f of files) {
+          job.set(gone.size / files.length, `${gone.size} of ${files.length} models`);
+          await f.dir.handle.removeEntry(f.name);
+          gone.add(f);
+        }
+      } finally {
+        forget(gone);
+      }
+      return many ? `Deleted ${files.length} models` : `Deleted ${files[0].name}`;
+    });
   } else {
     const n = sel.node;
     if (n === root) { toast('The root folder cannot be deleted here', true); return; }
+    if (dirInUse(n)) throw stillBusy(n.name);
     const a = aggregate().get(n) || { count: 0, size: 0 };
     if (!confirm(`Delete the folder "${displayPath(n)}" and everything inside it?\n\nIt contains ${a.count} model(s), ${fmtSize(a.size)}, plus any subfolders and other files.\nThis cannot be undone.`)) return;
-    await n.parent.handle.removeEntry(n.name, { recursive: true });
-    n.parent.children = n.parent.children.filter(c => c !== n);
-    const gone = f => inside(f.dir, n);
-    history = history.filter(h => !gone(h.f) && !(h.from && inside(h.from, n)));
-    allFiles = allFiles.filter(f => !gone(f));
-    if (cur && gone(cur)) cur = null;
-    toast(`Deleted folder ${n.name}`);
+    run({ verb: 'deleting', title: `Deleting folder ${displayPath(n)}`, trees: [n] }, async job => {
+      // file by file, for the progress; the models among them are known by their path inside n
+      job.set(null, 'Counting files…');
+      const { files } = await walk(n.handle, false);
+      const cut = n.path.length + 1;
+      const tracked = new Map(allFiles.filter(f => inside(f.dir, n)).map(f => [(f.dir.path + '/' + f.name).slice(cut), f]));
+      const gone = new Set();
+      let whole = false, count = 0;
+      try {
+        for (const e of files) {
+          job.set(count / files.length, `${count} of ${files.length} files`);
+          await e.parent.removeEntry(e.name);
+          count++;
+          if (tracked.has(e.rel)) gone.add(tracked.get(e.rel));
+        }
+        job.set(null, 'Removing the folder…');
+        await n.parent.handle.removeEntry(n.name, { recursive: true });   // its subfolders, empty by now
+        whole = true;
+      } finally {
+        if (whole) tracked.forEach(f => gone.add(f));
+        forget(gone, whole ? n : null);   // stopped part way, it loses only what is gone
+      }
+      return `Deleted folder ${n.name}`;
+    });
   }
-  const rows = visibleRows();
-  sel = rows[Math.min(Math.max(i, 0), rows.length - 1)] || { kind: 'dir', node: root };
-  if (!cur && sel.kind === 'file') cur = sel.f;
-  show(); render();
+  stepOff();
 }
 
 async function newFolder(parent) {
+  if (treeJob(parent)) throw stillBusy(parent.name);
   const name = askName(`New folder inside ${displayPath(parent)}:`);
   if (!name) return;
-  if (await entryExists(parent.handle, name)) throw new Error(`"${name}" already exists`);
+  if (claimed(parent, name) || await entryExists(parent.handle, name)) throw new Error(`"${name}" already exists`);
   const handle = await parent.handle.getDirectoryHandle(name, { create: true });
   const node = { name, handle, path: parent.path ? parent.path + '/' + name : name, parent, children: [] };
   parent.children.push(node);
   parent.children.sort(byName);
   expandTo(parent);
-  sel = { kind: 'dir', node };
+  if (sel?.kind !== 'file') sel = { kind: 'dir', node };   // with a model selected, it stays so: "Move here" on the new folder moves it
   render();
   toast(`Created ${name}`);
 }
 
-async function undo() {
-  const last = history.pop();
+// undo the last move or rename that has finished, in the background (or the last reorder, at once)
+function undo() {
+  const last = history.at(-1);
   if (!last) return;
-  if (last.type === 'move') { await moveFileObj(last.f, last.from); toast(`Undid move of ${last.f.name}`); }
-  else { await renameFileObj(last.f, last.old); toast(`Undid rename (${last.old})`); }
-  cur = last.f; sel = { kind: 'file', f: last.f };
-  expandTo(last.f.dir);
-  show(); render();
+  if (last.type === 'order') {
+    history.pop();
+    last.snaps.forEach(restoreOrder);
+    const files = last.files.filter(f => allFiles.includes(f));
+    if (files.length) {
+      files.forEach(f => expandTo(f.dir));
+      sel = { kind: 'file', f: files[0] }; picked = new Set(files.length > 1 ? files : []);
+      if (!files.includes(cur)) { cur = files[0]; show(); }
+    }
+    render();
+    toast(`Undid ${last.what}`);
+    return;
+  }
+  const moves = last.type === 'move' ? last.moves : null;
+  const files = moves ? moves.map(m => m.f) : [last.f], many = files.length > 1;
+  const busyOne = files.find(fileJob);
+  if (busyOne) throw stillBusy(busyOne.name);
+  if (moves) {
+    const m = moves.find(m => treeJob(m.from));
+    if (m) throw stillBusy(m.from.name);
+    moves.forEach(m => checkFree(m.from, [m.f.name]));
+  } else checkFree(last.f.dir, [last.old]);
+  history.pop();
+  if (!moves) {
+    run({ verb: 'renaming', title: `Undoing rename of ${last.f.name}`, files, claims: [[last.f.dir, last.old]] }, async job => {
+      await renameFileObj(last.f, last.old, tally(job, files).add);
+      cur = last.f; sel = { kind: 'file', f: last.f }; picked.clear();
+      expandTo(last.f.dir);
+      show(); render();
+      return `Undid rename (${last.old})`;
+    });
+    return;
+  }
+  run({
+    verb: 'moving', title: many ? `Undoing move of ${files.length} models` : `Undoing move of ${files[0].name}`,
+    files, dirs: moves.map(m => m.from), claims: moves.map(m => [m.from, m.f.name]),
+  }, async job => {
+    const left = [...moves], t = tally(job, files);
+    try {
+      while (left.length) {
+        const m = left.at(-1);
+        await moveFileObj(m.f, m.from, t.add);
+        if (m.anchor !== undefined && m.from.custom) place(m.from, [m.f], m.anchor);
+        left.pop(); t.next(m.f);
+      }
+    } finally {
+      if (left.length) history.push({ type: 'move', moves: left });   // keep what could not be undone
+    }
+    files.forEach(f => expandTo(f.dir));
+    cur = files[0]; sel = { kind: 'file', f: files[0] };
+    picked = new Set(many ? files : []);
+    show(); render();
+    return many ? `Undid move of ${files.length} models` : `Undid move of ${files[0].name}`;
+  });
 }
 
 // ---------- keyboard ----------
 document.addEventListener('keydown', e => {
   if (!root || e.target.tagName === 'INPUT') return;
   if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'z') { e.preventDefault(); op(undo); return; }
+  if (e.altKey && !e.ctrlKey && !e.metaKey && (e.key === 'ArrowUp' || e.key === 'ArrowDown')) {
+    e.preventDefault(); op(() => shiftSelected(e.key === 'ArrowUp' ? -1 : 1)); return;
+  }
   if (e.ctrlKey || e.metaKey || e.altKey || busy) return;
 
   const rows = visibleRows();
@@ -506,6 +1071,7 @@ document.addEventListener('keydown', e => {
         if (parent) select({ kind: 'dir', node: parent });
       }
       break;
+    case 'Escape': if (picked.size) { picked.clear(); render(); } break;
     case 'Enter': e.preventDefault(); op(renameSelected); break;
     case 'Delete': e.preventDefault(); op(deleteSelected); break;
     case 'n': case 'N': {
